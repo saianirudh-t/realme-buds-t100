@@ -80,7 +80,9 @@ class BudsHandoffService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    // Separate executors so a blocking RFCOMM connect() never blocks sendPeerLine()!
+    private val sendExecutor = Executors.newSingleThreadExecutor()
+    private val connectExecutor = Executors.newSingleThreadExecutor()
     private val btManager by lazy {
         getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     }
@@ -129,8 +131,15 @@ class BudsHandoffService : Service() {
         }
         serverSocket = null
         if (instance === this) instance = null
-        ioExecutor.shutdownNow()
+        sendExecutor.shutdownNow()
+        connectExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // Samsung One UI sends onTaskRemoved on swipe-away; keep the switch listener alive.
+        start(applicationContext)
     }
 
     private fun hasBtPermission(): Boolean {
@@ -244,7 +253,7 @@ class BudsHandoffService : Service() {
         val adapter = btAdapter ?: return
         if (!adapter.isEnabled || !hasBtPermission()) return
 
-        ioExecutor.execute {
+        connectExecutor.execute {
             val uuid = UUID.fromString(PEER_UUID_STR)
             val candidates = adapter.bondedDevices.orEmpty().filter { dev ->
                 val n = (dev.name ?: "").lowercase()
@@ -310,42 +319,54 @@ class BudsHandoffService : Service() {
     }
 
     private fun handleIncomingLine(line: String) {
-        // If Flutter UI is open, let it handle both state updates and commands.
-        val listener = uiEventListener
-        if (listener != null) {
-            emitUi(mapOf("type" to "peerBtMessage", "message" to line))
-            return
-        }
-
-        // Background headless handling when app UI is closed/swiped away!
+        // ALWAYS execute `release` and `takeover` directly in native Kotlin so switching
+        // works even when the Flutter UI is minimized, frozen by One UI, or swiped away!
         try {
             val json = JSONObject(line)
-            if (json.optString("type") != "cmd") return
-            val id = json.optInt("id", -1)
-            val action = json.optString("action")
-            when (action) {
-                "release" -> {
-                    setBudsAudioNative(connect = false) { ok ->
-                        replyCmd(id, mapOf("ok" to true, "released" to ok, "connected" to false))
-                        sendNativeStatus()
-                    }
-                }
-                "takeover" -> {
-                    setBudsAudioNative(connect = true) { ok ->
-                        replyCmd(
-                            id,
-                            mapOf(
-                                "ok" to true,
-                                "connected" to ok,
-                                "btEnabled" to (btAdapter?.isEnabled == true)
+            val type = json.optString("type")
+            if (type == "cmd") {
+                val id = json.optInt("id", -1)
+                val action = json.optString("action")
+                when (action) {
+                    "release" -> {
+                        setBudsAudioNative(connect = false) { ok ->
+                            replyCmd(
+                                id,
+                                mapOf("ok" to true, "released" to ok, "connected" to false)
                             )
-                        )
-                        sendNativeStatus()
+                            sendNativeStatus()
+                            emitUi(mapOf("type" to "nativeReleased"))
+                        }
+                        return
+                    }
+                    "takeover" -> {
+                        setBudsAudioNative(connect = true) { ok ->
+                            val isConn = ok || isBudsConnectedNative()
+                            replyCmd(
+                                id,
+                                mapOf(
+                                    "ok" to true,
+                                    "connected" to isConn,
+                                    "btEnabled" to (btAdapter?.isEnabled == true)
+                                )
+                            )
+                            sendNativeStatus()
+                            emitUi(
+                                mapOf(
+                                    "type" to "nativeTakenOver",
+                                    "address" to (findBudsDevice()?.address ?: "")
+                                )
+                            )
+                        }
+                        return
                     }
                 }
             }
         } catch (_: Exception) {
         }
+
+        // Forward `status` and `reply` frames to Flutter UI if visible.
+        emitUi(mapOf("type" to "peerBtMessage", "message" to line))
     }
 
     private fun replyCmd(id: Int, data: Map<String, Any?>) {
@@ -456,7 +477,7 @@ class BudsHandoffService : Service() {
 
     private fun sendPeerLine(message: String): Boolean {
         val out = peerOut ?: return false
-        ioExecutor.execute {
+        sendExecutor.execute {
             try {
                 val bytes = (if (message.endsWith("\n")) message else "$message\n")
                     .toByteArray(Charsets.UTF_8)

@@ -1070,6 +1070,32 @@ class BudsController extends ChangeNotifier {
           unawaited(_handoff.onBtPeerMessage(msg));
         }
         break;
+      case 'nativeReleased':
+        if (!demoModeActive) {
+          _releaseHoldUntil = DateTime.now().add(const Duration(seconds: 25));
+          _resetDisconnectedState(source: 'Switched away');
+          _addLog(
+            LogDirection.sys,
+            'REMOTE_RELEASE',
+            '—',
+            note: 'Peer pulled earbuds away over Bluetooth',
+          );
+          notifyListeners();
+        }
+        break;
+      case 'nativeTakenOver':
+        if (!demoModeActive) {
+          _releaseHoldUntil = null;
+          _lastAutoConnectAttempt = null;
+          _addLog(
+            LogDirection.sys,
+            'REMOTE_TAKEOVER',
+            (event['address'] as String?) ?? '—',
+            note: 'Peer switched earbuds to this device',
+          );
+          unawaited(refreshBluetoothState(autoAttach: true, silent: true));
+        }
+        break;
       case 'error':
         _addLog(
           LogDirection.sys,

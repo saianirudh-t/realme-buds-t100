@@ -8,6 +8,7 @@
 #include <devpkey.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,39 @@ constexpr const char* kJlSppUuid = "FE010000-1234-5678-ABCD-00805F9B34FB";
 constexpr const char* kPeerSwitchUuid = "A1B2C3D4-E5F6-4711-8899-001122334455";
 // Official Windows Bluetooth IOCTL to drop an ACL link immediately so another host can connect.
 constexpr DWORD kIoctlBthDisconnectDevice = 0x0041000C;
+
+int64_t NowEpochMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string ExtractJsonString(const std::string& json, const std::string& key) {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return {};
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return {};
+  pos = json.find('"', pos + 1);
+  if (pos == std::string::npos) return {};
+  size_t end = json.find('"', pos + 1);
+  if (end == std::string::npos) return {};
+  return json.substr(pos + 1, end - pos - 1);
+}
+
+int ExtractJsonInt(const std::string& json, const std::string& key, int fallback = -1) {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return fallback;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return fallback;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (pos >= json.size() || !(std::isdigit(static_cast<unsigned char>(json[pos])) || json[pos] == '-')) {
+    return fallback;
+  }
+  return std::atoi(json.c_str() + pos);
+}
 
 // Windows Bluetooth battery property: {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2
 DEFINE_DEVPROPKEY(kDevPkeyBluetoothBattery, 0x104ea319, 0x6ee2, 0x4701, 0xbd,
@@ -1018,6 +1052,199 @@ void BudsBluetoothBridge::HandleConnectPeerBt(
   });
 }
 
+void BudsBluetoothBridge::SendPeerLineRaw(const std::string& message) {
+  SOCKET sock = INVALID_SOCKET;
+  {
+    std::lock_guard<std::mutex> lock(peer_mutex_);
+    sock = peer_socket_;
+  }
+  if (sock == INVALID_SOCKET || message.empty()) return;
+  const std::string line = message.back() == '\n' ? message : (message + "\n");
+  ::send(sock, line.data(), static_cast<int>(line.size()), 0);
+}
+
+std::string BudsBluetoothBridge::FindBudsAddressSync() {
+  if (!last_known_buds_address_.empty()) return last_known_buds_address_;
+  if (!HasBluetoothRadio()) return {};
+
+  BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
+  sp.dwSize = sizeof(sp);
+  sp.fReturnAuthenticated = TRUE;
+  sp.fReturnRemembered = TRUE;
+  sp.fReturnConnected = TRUE;
+  sp.fReturnUnknown = FALSE;
+  sp.fIssueInquiry = FALSE;
+
+  BLUETOOTH_DEVICE_INFO info{};
+  info.dwSize = sizeof(info);
+  HBLUETOOTH_DEVICE_FIND hfind = ::BluetoothFindFirstDevice(&sp, &info);
+  if (hfind != nullptr) {
+    do {
+      const std::string name = WideToUtf8(std::wstring(info.szName));
+      if (IsLikelyBudsT100Name(name)) {
+        last_known_buds_address_ = FormatMacAddress(info.Address.ullLong);
+        break;
+      }
+    } while (::BluetoothFindNextDevice(hfind, &info));
+    ::BluetoothFindDeviceClose(hfind);
+  }
+  return last_known_buds_address_;
+}
+
+bool BudsBluetoothBridge::IsBudsConnectedSync(const std::string& address) {
+  if (address.empty()) return false;
+  bool pnp_conn = false;
+  int pnp_bat = -1;
+  QueryPnpBluetoothStatus(address, &pnp_conn, &pnp_bat);
+  return pnp_conn || !connected_address_.empty();
+}
+
+bool BudsBluetoothBridge::EnableBluetoothSync() {
+  if (HasBluetoothRadio()) return true;
+  const wchar_t* cmd =
+      L"powershell.exe -NoProfile -WindowStyle Hidden -Command \""
+      L"Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+      L"$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | "
+      L"Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 "
+      L"-and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; "
+      L"Function Await($op, $t) { "
+      L"$net = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); "
+      L"$net.Wait(-1) | Out-Null; $net.Result }; "
+      L"[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null; "
+      L"[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null; "
+      L"Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) "
+      L"([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null; "
+      L"$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) "
+      L"([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]); "
+      L"$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' }; "
+      L"foreach ($r in $bt) { "
+      L"Await ($r.SetStateAsync([Windows.Devices.Radios.RadioState]::On)) "
+      L"([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null }\"";
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::wstring mutable_cmd(cmd);
+  if (::CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    ::WaitForSingleObject(pi.hProcess, 12000);
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+  }
+  for (int i = 0; i < 10; ++i) {
+    if (HasBluetoothRadio()) return true;
+    ::Sleep(300);
+  }
+  return false;
+}
+
+void BudsBluetoothBridge::SetAudioConnectionSync(const std::string& address,
+                                                 bool connect) {
+  BTH_ADDR bth_addr = 0;
+  if (!ParseMacAddress(address, &bth_addr)) return;
+  HANDLE radio = nullptr;
+  BLUETOOTH_FIND_RADIO_PARAMS rparams{};
+  rparams.dwSize = sizeof(rparams);
+  HBLUETOOTH_RADIO_FIND hfind = ::BluetoothFindFirstRadio(&rparams, &radio);
+  if (hfind != nullptr) ::BluetoothFindRadioClose(hfind);
+  if (radio == nullptr) return;
+
+  BLUETOOTH_DEVICE_INFO dev_info{};
+  dev_info.dwSize = sizeof(dev_info);
+  dev_info.Address.ullLong = bth_addr;
+
+  GUID a2dp{};
+  GUID hfp{};
+  ParseGuidString("0000110B-0000-1000-8000-00805F9B34FB", &a2dp);
+  ParseGuidString("0000111E-0000-1000-8000-00805F9B34FB", &hfp);
+
+  if (!connect) {
+    ::BluetoothSetServiceState(radio, &dev_info, &a2dp, BLUETOOTH_SERVICE_DISABLE);
+    ::BluetoothSetServiceState(radio, &dev_info, &hfp, BLUETOOTH_SERVICE_DISABLE);
+    DWORD bytes_returned = 0;
+    ULONGLONG raw_addr = static_cast<ULONGLONG>(bth_addr);
+    ::DeviceIoControl(radio, kIoctlBthDisconnectDevice, &raw_addr,
+                      sizeof(raw_addr), nullptr, 0, &bytes_returned, nullptr);
+  } else {
+    DWORD rc1 = ::BluetoothSetServiceState(radio, &dev_info, &a2dp,
+                                           BLUETOOTH_SERVICE_ENABLE);
+    DWORD rc2 = ::BluetoothSetServiceState(radio, &dev_info, &hfp,
+                                           BLUETOOTH_SERVICE_ENABLE);
+    if (rc1 != ERROR_SUCCESS && rc2 != ERROR_SUCCESS) {
+      ::BluetoothSetServiceState(radio, &dev_info, &a2dp, BLUETOOTH_SERVICE_DISABLE);
+      ::BluetoothSetServiceState(radio, &dev_info, &hfp, BLUETOOTH_SERVICE_DISABLE);
+      ::Sleep(250);
+      ::BluetoothSetServiceState(radio, &dev_info, &a2dp, BLUETOOTH_SERVICE_ENABLE);
+      ::BluetoothSetServiceState(radio, &dev_info, &hfp, BLUETOOTH_SERVICE_ENABLE);
+    }
+  }
+  ::CloseHandle(radio);
+}
+
+void BudsBluetoothBridge::SendNativeStatusToPeer() {
+  const std::string addr = FindBudsAddressSync();
+  const bool bt_on = HasBluetoothRadio();
+  const bool conn = bt_on && IsBudsConnectedSync(addr);
+  std::ostringstream oss;
+  oss << "{\"type\":\"status\",\"role\":\"pc\",\"connected\":"
+      << (conn ? "true" : "false")
+      << ",\"btEnabled\":" << (bt_on ? "true" : "false") << "}";
+  SendPeerLineRaw(oss.str());
+}
+
+void BudsBluetoothBridge::ExecuteNativeRelease(int req_id) {
+  release_hold_until_ms_.store(NowEpochMs() + 25000);
+  HandleStopLocateTone();
+  DisconnectInternal(true, "Switched to Mobile");
+  const std::string addr = FindBudsAddressSync();
+  if (!addr.empty()) {
+    SetAudioConnectionSync(addr, false);
+  }
+  if (req_id >= 0) {
+    std::ostringstream oss;
+    oss << "{\"type\":\"reply\",\"id\":" << req_id
+        << ",\"ok\":true,\"released\":true,\"connected\":false}";
+    SendPeerLineRaw(oss.str());
+  }
+  SendNativeStatusToPeer();
+  flutter::EncodableMap evt;
+  evt[flutter::EncodableValue("type")] =
+      flutter::EncodableValue("nativeReleased");
+  EmitEvent(evt);
+}
+
+void BudsBluetoothBridge::ExecuteNativeTakeover(int req_id) {
+  release_hold_until_ms_.store(0);
+  const bool bt_on = EnableBluetoothSync();
+  const std::string addr = FindBudsAddressSync();
+  bool connected = false;
+  if (bt_on && !addr.empty()) {
+    SetAudioConnectionSync(addr, true);
+    for (int i = 0; i < 8; ++i) {
+      ::Sleep(400);
+      if (IsBudsConnectedSync(addr)) {
+        connected = true;
+        break;
+      }
+    }
+  }
+  if (req_id >= 0) {
+    std::ostringstream oss;
+    oss << "{\"type\":\"reply\",\"id\":" << req_id
+        << ",\"ok\":true,\"connected\":" << (connected ? "true" : "false")
+        << ",\"btEnabled\":" << (bt_on ? "true" : "false") << "}";
+    SendPeerLineRaw(oss.str());
+  }
+  SendNativeStatusToPeer();
+  flutter::EncodableMap evt;
+  evt[flutter::EncodableValue("type")] =
+      flutter::EncodableValue("nativeTakenOver");
+  evt[flutter::EncodableValue("address")] = flutter::EncodableValue(addr);
+  EmitEvent(evt);
+}
+
 void BudsBluetoothBridge::StartPeerReader(SOCKET sock, const std::string& name,
                                           const std::string& addr) {
   {
@@ -1032,6 +1259,9 @@ void BudsBluetoothBridge::StartPeerReader(SOCKET sock, const std::string& name,
   evt[flutter::EncodableValue("name")] = flutter::EncodableValue(name);
   evt[flutter::EncodableValue("address")] = flutter::EncodableValue(addr);
   EmitEvent(evt);
+
+  // Immediately push live PC status to phone upon Bluetooth link up.
+  std::thread([this]() { SendNativeStatusToPeer(); }).detach();
 
   if (peer_reader_thread_.joinable()) {
     peer_reader_thread_.detach();
@@ -1048,14 +1278,30 @@ void BudsBluetoothBridge::StartPeerReader(SOCKET sock, const std::string& name,
         std::string line = accum.substr(0, pos);
         accum.erase(0, pos + 1);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) {
-          flutter::EncodableMap mevt;
-          mevt[flutter::EncodableValue("type")] =
-              flutter::EncodableValue("peerBtMessage");
-          mevt[flutter::EncodableValue("message")] =
-              flutter::EncodableValue(line);
-          EmitEvent(mevt);
+        if (line.empty()) continue;
+
+        // Handle `release` and `takeover` directly in native C++ so switching
+        // works INSTANTLY even when the Windows window is hidden in the tray!
+        const std::string type = ExtractJsonString(line, "type");
+        if (type == "cmd") {
+          const std::string action = ExtractJsonString(line, "action");
+          const int id = ExtractJsonInt(line, "id", -1);
+          if (action == "release") {
+            std::thread([this, id]() { ExecuteNativeRelease(id); }).detach();
+            continue;
+          }
+          if (action == "takeover") {
+            std::thread([this, id]() { ExecuteNativeTakeover(id); }).detach();
+            continue;
+          }
         }
+
+        flutter::EncodableMap mevt;
+        mevt[flutter::EncodableValue("type")] =
+            flutter::EncodableValue("peerBtMessage");
+        mevt[flutter::EncodableValue("message")] =
+            flutter::EncodableValue(line);
+        EmitEvent(mevt);
       }
     }
     bool was_current = false;

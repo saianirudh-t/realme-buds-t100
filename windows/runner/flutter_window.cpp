@@ -6,7 +6,6 @@
 #include "flutter/generated_plugin_registrant.h"
 
 namespace {
-constexpr UINT WM_TRAY_ICON = WM_APP + 102;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuOpenId = 1001;
 constexpr UINT kMenuExitId = 1002;
@@ -84,6 +83,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         return 0;
       }
       break;
+    case WM_SHOW_EXISTING_WINDOW:
+      ::ShowWindow(hwnd, SW_SHOW);
+      ::ShowWindow(hwnd, SW_RESTORE);
+      ::SetForegroundWindow(hwnd);
+      return 0;
     case WM_TRAY_ICON:
       if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
         ::ShowWindow(hwnd, SW_SHOW);

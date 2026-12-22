@@ -27,6 +27,8 @@
 #include <vector>
 
 constexpr UINT WM_BUDS_BT_CALLBACK = WM_APP + 101;
+constexpr UINT WM_TRAY_ICON = WM_APP + 102;
+constexpr UINT WM_SHOW_EXISTING_WINDOW = WM_APP + 103;
 
 // Native Windows Classic Bluetooth RFCOMM/SPP bridge for realme Buds T100.
 // Mirrors Android's BudsBluetoothBridge.kt channel contract exactly:
@@ -120,6 +122,18 @@ class BudsBluetoothBridge {
   std::thread peer_reader_thread_;
   std::thread peer_connect_thread_;
   std::string peer_address_;
+  std::string last_known_buds_address_;
+  std::atomic<int64_t> release_hold_until_ms_{0};
+
+  // Native background helpers so remote switching works even when the UI window is hidden.
+  void SendPeerLineRaw(const std::string& message);
+  void SendNativeStatusToPeer();
+  void ExecuteNativeRelease(int req_id);
+  void ExecuteNativeTakeover(int req_id);
+  void SetAudioConnectionSync(const std::string& address, bool connect);
+  bool EnableBluetoothSync();
+  std::string FindBudsAddressSync();
+  bool IsBudsConnectedSync(const std::string& address);
 };
 
 #endif  // RUNNER_BUDS_BLUETOOTH_BRIDGE_H_
